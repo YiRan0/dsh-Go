@@ -17,6 +17,7 @@ import '../chat/dsh_ui/dsh_ui.dart';
 import '../chat/render/markdown_body.dart';
 import '../chat/widgets/chat_card.dart';
 import '../chat/widgets/message_actions.dart';
+import '../chat/widgets/message_selection.dart';
 import '../chat/widgets/notice_row.dart';
 import '../chat/widgets/user_bubble.dart';
 import '../common/capsule_chip.dart';
@@ -535,32 +536,61 @@ class BotEventLine extends StatelessWidget {
 }
 
 /// A Bot's words in its own chat: bare full-width Markdown, like the chat's
-/// replies; long-press copies or selects.
+/// replies; a finger's long-press selects in place, the toolbar quotes or
+/// copies (a screen reader's long-press opens the menu).
 class BotReplyText extends StatelessWidget {
-  const BotReplyText({super.key, required this.text, this.streaming = false});
+  const BotReplyText({super.key, required this.text, this.streaming = false, this.onQuote});
 
   final String text;
   final bool streaming;
 
+  /// 「引用」 in the selection toolbar and the menu; null leaves it out.
+  final ValueChanged<String>? onQuote;
+
   Future<void> _menu(BuildContext context) async {
+    // Copy / quote carry a one-line summary of each visual reply, never its
+    // raw JSON — the same text the chat's own replies hand over.
+    final plain = dshUiPlainText(text);
+    final onQuote = this.onQuote;
     final action = await showMessageMenu(
       context,
-      text: text,
-      actions: const [MessageAction.copy, MessageAction.selectText],
+      text: plain,
+      actions: [MessageAction.copy, MessageAction.selectText, if (onQuote != null) MessageAction.quote],
     );
     if (!context.mounted || action == null) return;
-    if (action == MessageAction.copy) {
-      await copyMessage(context, text);
-    } else if (action == MessageAction.selectText) {
-      await showSelectTextSheet(context, text, markdown: true);
+    switch (action) {
+      case MessageAction.copy:
+        await copyMessage(context, plain);
+      case MessageAction.selectText:
+        await showSelectTextSheet(context, plain, markdown: true, onQuote: onQuote);
+      case MessageAction.quote:
+        onQuote?.call(plain);
+      case MessageAction.share ||
+          MessageAction.readAloud ||
+          MessageAction.regenerate ||
+          MessageAction.branch ||
+          MessageAction.edit:
+        break;
     }
   }
 
   @override
-  Widget build(BuildContext context) => GestureDetector(
-    onLongPress: streaming ? null : () => _menu(context),
-    child: MarkdownBody(text: text, streaming: streaming, selectable: false, repairBareViews: true),
-  );
+  Widget build(BuildContext context) {
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      onLongPress: streaming || text.isEmpty ? null : () => _menu(context),
+      child: MessageSelection(
+        text: dshUiPlainText(text),
+        onQuote: onQuote,
+        // A reply still being written opens no menu: its words change under the
+        // finger and the toolbar would act on a half sentence.
+        onMore: streaming ? null : () => _menu(context),
+        live: streaming,
+        child: MarkdownBody(text: text, streaming: streaming, selectable: false, repairBareViews: true),
+      ),
+    );
+  }
 }
 
 /// One message in a group: the speaker's face and name on the first of a
@@ -580,6 +610,7 @@ class GroupMessage extends StatelessWidget {
     this.admin = false,
     this.onOpenBot,
     this.onShowAll,
+    this.onQuote,
   });
 
   final DsBotItem item;
@@ -592,6 +623,9 @@ class GroupMessage extends StatelessWidget {
 
   /// A long post sent as a file: reads it whole.
   final VoidCallback? onShowAll;
+
+  /// 「引用」 in the selection toolbar; null leaves it out.
+  final ValueChanged<String>? onQuote;
 
   static const face = 28.0;
   static const gap = 10.0;
@@ -634,7 +668,7 @@ class GroupMessage extends StatelessWidget {
               ],
             ),
           ),
-        BotReplyText(text: item.text),
+        BotReplyText(text: item.text, onQuote: onQuote),
         if (onShowAll != null)
           TextButton(
             onPressed: onShowAll,
@@ -691,11 +725,14 @@ class BotTypingLine extends StatelessWidget {
 
 /// The person's message.
 class BotUserMessage extends StatelessWidget {
-  const BotUserMessage({super.key, required this.text, this.pending = false, this.images = 0});
+  const BotUserMessage({super.key, required this.text, this.pending = false, this.images = 0, this.onQuote});
 
   final String text;
   final bool pending;
   final int images;
+
+  /// 「引用」 in the selection toolbar; null leaves it out.
+  final ValueChanged<String>? onQuote;
 
   @override
   Widget build(BuildContext context) {
@@ -704,7 +741,7 @@ class BotUserMessage extends StatelessWidget {
     final shown = images > 0 && text.isEmpty ? l10n.botsImagePlaceholder : text;
     return Align(
       alignment: Alignment.centerRight,
-      child: UserBubble(text: shown, pendingLabel: pending ? l10n.botsSending : null),
+      child: UserBubble(text: shown, pendingLabel: pending ? l10n.botsSending : null, onQuote: onQuote),
     );
   }
 }

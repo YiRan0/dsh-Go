@@ -3,9 +3,13 @@
 // the new Bot form and the new group sheet create, memory is edited in place,
 // a member's work is stopped.
 
+import 'package:dsh_app/state/bots_state.dart' show botChatProvider, dsBotProvider;
+import 'package:dsh_app/state/composer_quote.dart';
+import 'package:dsh_app/state/hosts_state.dart' show HostRef;
 import 'package:dsh_app/state/models_state.dart';
 import 'package:dsh_app/ui/bots/bot_chat_kit.dart' show BotReplyText;
 import 'package:dsh_app/ui/bots/bot_chat_page.dart';
+import 'package:dsh_app/ui/bots/bot_draft_send.dart';
 import 'package:dsh_app/ui/bots/bot_details_page.dart';
 import 'package:dsh_app/ui/bots/bots_page.dart';
 import 'package:dsh_app/ui/bots/drawer_row.dart';
@@ -14,11 +18,17 @@ import 'package:dsh_app/ui/bots/new_room_sheet.dart';
 import 'package:dsh_app/ui/bots/room_chat_page.dart';
 import 'package:dsh_app/ui/bots/room_details_page.dart';
 import 'package:dsh_app/ui/chat/dsh_ui/dsh_ui.dart';
+import 'package:dsh_app/ui/chat/widgets/message_selection.dart';
+import 'package:dsh_app/ui/chat/widgets/quote_chip.dart';
 import 'package:dsh_app/ui/shell/page_frame.dart';
 import 'package:dsh_app/ui/theme/app_icons.dart';
 import 'package:dsh_client/dsh_client.dart';
+import 'dart:async';
+
+import 'package:flutter/gestures.dart' show kLongPressTimeout;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -120,6 +130,216 @@ void main() {
     send({'phase': 'end'});
     await frames(tester, 2);
     expect(tester.widgetList<BotReplyText>(find.byType(BotReplyText)).where((row) => row.streaming), isEmpty);
+  });
+
+  // 引用追问: a long-press selects in place, the toolbar quotes the words into
+  // the composer above, and they go out in front of the next message.
+  Future<void> hold(WidgetTester tester, Offset at) async {
+    final gesture = await tester.startGesture(at);
+    for (var held = Duration.zero; held < kLongPressTimeout * 1.2; held += const Duration(milliseconds: 16)) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await gesture.up();
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('a long-press on a Bot reply quotes the words it selects', (tester) async {
+    await open(tester, const BotChatPage(botId: 'b2'));
+    expect(find.byType(QuoteChip), findsNothing);
+    final reply = find.byType(BotReplyText).last;
+    await hold(tester, tester.getCenter(reply));
+    expect(find.text('引用'), findsWidgets);
+    await tester.tap(find.text('引用').last);
+    await frames(tester, 3);
+    expect(find.byType(QuoteChip), findsOneWidget);
+    final chip = tester.widget<QuoteChip>(find.byType(QuoteChip));
+    expect(chip.quote.trim(), isNotEmpty);
+    expect(find.textContaining(chip.quote), findsWidgets);
+  });
+
+  testWidgets('a quote waits above the composer and leads the next message', (tester) async {
+    final fake = await open(tester, const BotChatPage(botId: 'b2'));
+    final quotes = ProviderScope.containerOf(tester.element(find.byType(BotChatPage))).read(composerQuoteProvider.notifier);
+    quotes.set(botQuoteKey(HostRef.local, 'b2'), '第一段');
+    await frames(tester, 3);
+    expect(tester.widget<QuoteChip>(find.byType(QuoteChip)).quote, '第一段');
+
+    await tester.enterText(find.byType(TextField), '照这个改');
+    await tester.pump();
+    await tester.tap(find.byIcon(AppIcons.send));
+    await tester.pump();
+    expect(fake.calls.last.$2, {'sessionId': 'b2', 'text': '> 第一段\n\n照这个改'});
+    await frames(tester, 3);
+    expect(find.byType(QuoteChip), findsNothing);
+
+    // A failed send hands the passage back with the text.
+    quotes.set(botQuoteKey(HostRef.local, 'b2'), '第二段');
+    await frames(tester, 3);
+    fake.handlers['send'] = (_) => throw StateError('host went away');
+    await tester.enterText(find.byType(TextField), '这段也改');
+    await tester.pump();
+    await tester.tap(find.byIcon(AppIcons.send));
+    await frames(tester, 3);
+    expect(find.byType(QuoteChip), findsOneWidget);
+    expect(tester.widget<TextField>(find.byType(TextField)).controller?.text, '这段也改');
+  });
+
+
+  // 回归: a Host that answers after the person left the chat must not touch the
+  // page's ref, and the passage it carried still goes with the message.
+  testWidgets('a send that lands after the chat closed does not touch the page', (tester) async {
+    final fake = FakeDsBotTransport();
+    final landing = Completer<Object?>();
+    fake.handlers['send'] = (_) => landing.future;
+    final show = ValueNotifier(true);
+    addTearDown(show.dispose);
+    usePhoneView(tester);
+    // The scope outlives the page: only the composer's page leaves, as it does
+    // when the person closes the chat while the Host is still answering.
+    await tester.pumpWidget(
+      goldenApp(
+        home: ValueListenableBuilder<bool>(
+          valueListenable: show,
+          builder: (context, shown, _) => shown ? const DraftProbe(botId: 'b2') : const SizedBox(),
+        ),
+        brightness: Brightness.light,
+        overrides: dsBotOverrides(fake),
+      ),
+    );
+    await frames(tester);
+    final container = ProviderScope.containerOf(tester.element(find.byType(DraftProbe)));
+    final key = botQuoteKey(HostRef.local, 'b2');
+    container.read(composerQuoteProvider.notifier).set(key, '第一段');
+    await frames(tester, 3);
+
+    await tester.enterText(find.byType(TextField), '照这个改');
+    await tester.pump();
+    await tester.tap(find.byIcon(AppIcons.send));
+    await tester.pump();
+    expect(fake.calls.lastWhere((call) => call.$1 == 'send').$2['text'], '> 第一段\n\n照这个改');
+
+    // The person leaves before the Host answers.
+    show.value = false;
+    await tester.pump();
+    expect(find.byType(DraftProbe), findsNothing);
+    landing.complete(true);
+    await frames(tester, 3);
+    expect(tester.takeException(), isNull);
+    // The passage went out with the message; the page's copy is gone either way.
+    expect(container.read(composerQuoteProvider)[key], isNull);
+  });
+
+  // 回归: an old reply must not undo what the person did to the passage while
+  // it was in flight — the same text added again is still a new choice.
+  testWidgets('a send that left earlier keeps the passage placed since', (tester) async {
+    final fake = FakeDsBotTransport();
+    final landing = Completer<Object?>();
+    fake.handlers['send'] = (_) => landing.future;
+    final show = ValueNotifier(true);
+    addTearDown(show.dispose);
+    usePhoneView(tester);
+    await tester.pumpWidget(
+      goldenApp(
+        home: ValueListenableBuilder<bool>(
+          valueListenable: show,
+          builder: (context, shown, _) => shown ? const BotChatPage(botId: 'b2') : const SizedBox(),
+        ),
+        brightness: Brightness.light,
+        overrides: dsBotOverrides(fake),
+      ),
+    );
+    await frames(tester);
+    final container = ProviderScope.containerOf(tester.element(find.byType(BotChatPage)));
+    final quotes = container.read(composerQuoteProvider.notifier);
+    final key = botQuoteKey(HostRef.local, 'b2');
+    quotes.set(key, '第一段');
+    await frames(tester, 3);
+
+    await tester.enterText(find.byType(TextField), '照这个改');
+    await tester.pump();
+    await tester.tap(find.byIcon(AppIcons.send));
+    await tester.pump();
+    expect(fake.calls.lastWhere((call) => call.$1 == 'send').$2['text'], '> 第一段\n\n照这个改');
+
+    // Removed and put back — the same words, but a passage this send never saw.
+    await tester.tap(find.descendant(of: find.byType(QuoteChip), matching: find.byIcon(AppIcons.close)));
+    await frames(tester, 3);
+    quotes.set(key, '第一段');
+    await frames(tester, 3);
+
+    landing.complete(true);
+    await frames(tester, 3);
+    expect(tester.takeException(), isNull);
+    expect(container.read(composerQuoteProvider)[key], '第一段');
+  });
+
+  // 回归: a failed send brings back what it carried, never a passage the person
+  // removed while it was out.
+  testWidgets('a failed send leaves a passage removed since removed', (tester) async {
+    final fake = FakeDsBotTransport();
+    final landing = Completer<Object?>();
+    fake.handlers['send'] = (_) => landing.future;
+    usePhoneView(tester);
+    await tester.pumpWidget(goldenApp(home: const BotChatPage(botId: 'b2'), brightness: Brightness.light, overrides: dsBotOverrides(fake)));
+    await frames(tester);
+    final container = ProviderScope.containerOf(tester.element(find.byType(BotChatPage)));
+    final key = botQuoteKey(HostRef.local, 'b2');
+    container.read(composerQuoteProvider.notifier).set(key, '第一段');
+    await frames(tester, 3);
+
+    await tester.enterText(find.byType(TextField), '照这个改');
+    await tester.pump();
+    await tester.tap(find.byIcon(AppIcons.send));
+    await tester.pump();
+
+    await tester.tap(find.descendant(of: find.byType(QuoteChip), matching: find.byIcon(AppIcons.close)));
+    await frames(tester, 3);
+    expect(container.read(composerQuoteProvider)[key], isNull);
+
+    landing.completeError(StateError('delayed rejection'));
+    await frames(tester, 3);
+    expect(tester.takeException(), isNull);
+    expect(tester.widget<TextField>(find.byType(TextField)).controller?.text, '照这个改');
+    expect(container.read(composerQuoteProvider)[key], isNull);
+  });
+  // 回归: a reply still being written must not offer 「更多」: its words change
+  // under the finger, so the menu would act on a half sentence.
+  testWidgets('a reply still being written offers no 「更多」', (tester) async {
+    final fake = await open(tester, const BotChatPage(botId: 'm1'));
+    void send(Map<String, Object?> data) =>
+        fake.emit('stream', {'botId': 'm1', 'sessionId': 'm1-c', 'attemptId': 'writing', ...data});
+    Finder live() => find.byWidgetPredicate((row) => row is BotReplyText && row.streaming);
+    MessageSelection selectionOf(Finder row) => tester.widget<MessageSelection>(
+          find.descendant(of: row, matching: find.byType(MessageSelection)),
+        );
+    // A finished reply keeps its menu.
+    final settled = find.byWidgetPredicate((row) => row is BotReplyText && !row.streaming).last;
+    expect(selectionOf(settled).live, isFalse);
+    expect(selectionOf(settled).onMore, isNotNull);
+
+    send({'phase': 'start'});
+    await frames(tester, 2);
+    send({'text': '正在写'});
+    await frames(tester, 2);
+    expect(selectionOf(live()).live, isTrue);
+    expect(selectionOf(live()).onMore, isNull);
+
+    send({'phase': 'end'});
+    await frames(tester, 2);
+    expect(live(), findsNothing);
+  });
+
+  testWidgets('in a group the passage above the composer is that group\'s own', (tester) async {
+    final fake = await open(tester, const RoomChatPage(roomId: 'r1'));
+    final quotes = ProviderScope.containerOf(tester.element(find.byType(RoomChatPage))).read(composerQuoteProvider.notifier);
+    quotes.set(botQuoteKey(HostRef.local, 'r1'), '发布会');
+    await frames(tester, 3);
+    expect(tester.widget<QuoteChip>(find.byType(QuoteChip)).quote, '发布会');
+    await tester.enterText(find.byType(TextField), '定在几点');
+    await tester.pump();
+    await tester.tap(find.byIcon(AppIcons.send));
+    await tester.pump();
+    expect(fake.calls.last.$2, {'sessionId': 'r1', 'text': '> 发布会\n\n定在几点'});
   });
 
   // #1395: a card in a Bot's reply answers like one in a chat, and the answer reads as a tag.
@@ -361,4 +581,48 @@ void main() {
     );
     expect(find.byKey(const ValueKey('dsbot-drawer-row')), findsNothing);
   });
+}
+
+/// A composer that sends through `sendBotDraft` alone, so a test can leave the
+/// page while the Host is still answering.
+class DraftProbe extends ConsumerStatefulWidget {
+  const DraftProbe({super.key, required this.botId});
+
+  final String botId;
+
+  @override
+  ConsumerState<DraftProbe> createState() => _DraftProbeState();
+}
+
+class _DraftProbeState extends ConsumerState<DraftProbe> {
+  final _input = TextEditingController();
+
+  @override
+  void dispose() {
+    _input.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // The team's own load is what gives the chat its API; watch it as the page does.
+    ref.watch(dsBotProvider);
+    return Scaffold(
+    body: Column(
+      children: [
+        TextField(controller: _input),
+        IconButton(
+          icon: const Icon(AppIcons.send),
+          onPressed: () => sendBotDraft(
+            context,
+            ref,
+            _input,
+            botId: widget.botId,
+            send: (text) => ref.read(botChatProvider(widget.botId).notifier).send(text),
+          ),
+        ),
+      ],
+    ),
+    );
+  }
 }

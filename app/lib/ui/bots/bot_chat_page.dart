@@ -11,11 +11,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/l10n.dart';
 import '../../state/settings_state.dart';
 import '../../state/bots_state.dart';
+import '../../state/composer_quote.dart';
 import '../../state/connection_state.dart';
 import '../chat/composer.dart';
 import '../chat/dsh_ui/dsh_ui.dart';
 import '../chat/model_sheet.dart';
 import '../chat/widgets/approval_card.dart';
+import '../chat/widgets/quote_chip.dart';
 import '../common/status_dot.dart';
 import '../common/typing_indicator.dart';
 import '../features/feature_kit.dart';
@@ -49,6 +51,9 @@ class _BotChatPageState extends ConsumerState<BotChatPage> {
   final _focus = FocusNode();
   final _scrolled = ValueNotifier(0.0);
   late final DsBotViewingController _viewing;
+
+  /// 引用追问: this Bot's passage, kept apart per host.
+  String get quoteKey => botQuoteKey(ref.read(dsBotProvider).host, widget.botId);
 
   @override
   void initState() {
@@ -86,6 +91,13 @@ class _BotChatPageState extends ConsumerState<BotChatPage> {
       botId: widget.botId,
       send: (text) => ref.read(botChatProvider(widget.botId).notifier).send(text),
     );
+  }
+
+  /// 引用追问: the passage waits above the composer, sent in front of the next
+  /// message as a Markdown blockquote.
+  void _quote(String passage) {
+    ref.read(composerQuoteProvider.notifier).set(quoteKey, passage);
+    _focus.requestFocus();
   }
 
   /// A card's answer, sent as the person's message (`[dsh-ui reply] …`).
@@ -135,6 +147,8 @@ class _BotChatPageState extends ConsumerState<BotChatPage> {
     final topInset = BotChatHeader.heightOf(context);
     final rooms = {for (final room in team.rooms) room.id: room.name};
     final readOnly = status.readOnly != null;
+    // 引用追问: this Bot's own passage, above its composer.
+    final quote = ref.watch(composerQuoteProvider.select((quotes) => quotes[quoteKey]));
     final modelScope = BotActionScope(ref, botId: bot.id);
     final sendTarget = BotActionScope(ref, botId: bot.id);
 
@@ -164,7 +178,11 @@ class _BotChatPageState extends ConsumerState<BotChatPage> {
                 padding: rowPadding(row),
                 child: switch (row) {
                   BotTimeRow(:final time) => BotTimeLine(time),
-                  BotPendingRow(:final pending) => BotUserMessage(text: pending.text, pending: true),
+                  BotPendingRow(:final pending) => BotUserMessage(
+                    text: pending.text,
+                    pending: true,
+                    onQuote: readOnly ? null : _quote,
+                  ),
                   BotStreamingRow() => Consumer(
                     builder: (context, ref, _) {
                       final text = ref.watch(feed.select((s) => s.streaming));
@@ -175,14 +193,18 @@ class _BotChatPageState extends ConsumerState<BotChatPage> {
                   ),
                   BotTypingRow() => const SizedBox.shrink(),
                   BotItemRow(:final item) => switch (item.kind) {
-                    DsBotItemKind.user => BotUserMessage(text: item.text, images: item.images),
+                    DsBotItemKind.user => BotUserMessage(
+                      text: item.text,
+                      images: item.images,
+                      onQuote: readOnly ? null : _quote,
+                    ),
                     DsBotItemKind.bot => _WithCards(
                       chat: chat,
                       item: item,
                       sessionId: bot.sessionId,
                       running: ownTurn,
                       onReply: readOnly ? null : (text) => _reply(sendTarget, bot.sessionId, text),
-                      child: BotReplyText(text: item.text),
+                      child: BotReplyText(text: item.text, onQuote: readOnly ? null : _quote),
                     ),
                     DsBotItemKind.event => BotEventLine(
                       text: chatEventText(item, roomName: rooms[item.roomId]),
@@ -235,6 +257,15 @@ class _BotChatPageState extends ConsumerState<BotChatPage> {
           onSend: () => _send(sendTarget, bot.sessionId),
           onStop: _stopGuard.action(botId: bot.id),
           placeholder: l10n.botsComposerHint(bot.name),
+          tray: ComposerTrayStack.maybe(
+            quote: switch (quote) {
+              final quote? => QuoteChip(
+                quote: quote,
+                onRemove: () => ref.read(composerQuoteProvider.notifier).clear(quoteKey),
+              ),
+              null => null,
+            },
+          ),
         ),
       ],
     );

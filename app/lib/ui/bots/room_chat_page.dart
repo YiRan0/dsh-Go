@@ -11,8 +11,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/l10n.dart';
 import '../../state/settings_state.dart';
 import '../../state/bots_state.dart';
+import '../../state/composer_quote.dart';
 import '../chat/composer.dart';
 import '../chat/widgets/chat_card.dart';
+import '../chat/widgets/quote_chip.dart';
 import '../common/status_dot.dart';
 import '../features/feature_kit.dart';
 import '../shell/page_frame.dart';
@@ -54,6 +56,9 @@ class _RoomChatPageState extends ConsumerState<RoomChatPage> {
   late final DsBotViewingController _viewing;
   late final BotMentionController _mentions = BotMentionController(input: _input);
 
+  /// 引用追问: this group's passage, kept apart per host.
+  String get quoteKey => botQuoteKey(ref.read(dsBotProvider).host, widget.roomId);
+
   @override
   void initState() {
     super.initState();
@@ -85,6 +90,13 @@ class _RoomChatPageState extends ConsumerState<RoomChatPage> {
       roomId: widget.roomId,
       send: (text) => ref.read(roomChatProvider(widget.roomId).notifier).send(text),
     );
+  }
+
+  /// 引用追问: the passage waits above the composer, sent in front of the next
+  /// message as a Markdown blockquote.
+  void _quote(String passage) {
+    ref.read(composerQuoteProvider.notifier).set(quoteKey, passage);
+    _focus.requestFocus();
   }
 
   Future<void> _continue(DsBotRoom room, BotActionScope target) async {
@@ -196,6 +208,8 @@ class _RoomChatPageState extends ConsumerState<RoomChatPage> {
     final rows = transcriptRows(chat.items, pending: chat.pending, typing: typing);
     final topInset = BotChatHeader.heightOf(context);
     final readOnly = status.readOnly != null;
+    // 引用追问: this group's own passage, above its composer.
+    final quote = ref.watch(composerQuoteProvider.select((quotes) => quotes[quoteKey]));
 
     return BotChatFrame(
       header: BotChatHeader(
@@ -223,11 +237,19 @@ class _RoomChatPageState extends ConsumerState<RoomChatPage> {
                 padding: rowPadding(row),
                 child: switch (row) {
                   BotTimeRow(:final time) => BotTimeLine(time),
-                  BotPendingRow(:final pending) => BotUserMessage(text: pending.text, pending: true),
+                  BotPendingRow(:final pending) => BotUserMessage(
+                    text: pending.text,
+                    pending: true,
+                    onQuote: readOnly ? null : _quote,
+                  ),
                   BotStreamingRow() => const SizedBox.shrink(),
                   BotTypingRow(:final bot, :final label) => BotTypingLine(bot: bot, label: label),
                   BotItemRow(:final item, :final continued) => switch (item.kind) {
-                    DsBotItemKind.user => BotUserMessage(text: item.text, images: item.images),
+                    DsBotItemKind.user => BotUserMessage(
+                      text: item.text,
+                      images: item.images,
+                      onQuote: readOnly ? null : _quote,
+                    ),
                     DsBotItemKind.bot => GroupMessage(
                       item: item,
                       bot: team.bot(item.botId),
@@ -237,6 +259,7 @@ class _RoomChatPageState extends ConsumerState<RoomChatPage> {
                           ? null
                           : () => Navigator.of(context).push(BotChatPage.route(item.botId!)),
                       onShowAll: item.whole == null ? null : () => _showAll(item, fullTextScope),
+                      onQuote: readOnly ? null : _quote,
                     ),
                     DsBotItemKind.event => BotEventLine(
                       text: roomEventText(item),
@@ -331,6 +354,15 @@ class _RoomChatPageState extends ConsumerState<RoomChatPage> {
           onSend: () => _send(sendTarget),
           onStop: _stopGuard.action(roomId: room.id),
           onKeyEvent: _mentions.handleKey,
+          tray: ComposerTrayStack.maybe(
+            quote: switch (quote) {
+              final quote? => QuoteChip(
+                quote: quote,
+                onRemove: () => ref.read(composerQuoteProvider.notifier).clear(quoteKey),
+              ),
+              null => null,
+            },
+          ),
           leading: MentionKey(
             onPressed: api == null || readOnly
                 ? null

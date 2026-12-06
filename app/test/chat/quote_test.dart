@@ -144,6 +144,29 @@ void main() {
       quotes.clear('s1');
       expect(container.read(composerQuoteProvider).keys, ['s2']);
     });
+
+    test('every edit marks the passage as no longer what an earlier send saw', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final quotes = container.read(composerQuoteProvider.notifier);
+      final sent = quotes.versionOf('s1');
+      quotes.set('s1', '第一段');
+      final placed = quotes.versionOf('s1');
+      expect(placed, greaterThan(sent));
+      // Putting back the very same words is still the person's new choice.
+      quotes.clear('s1');
+      quotes.set('s1', '第一段');
+      expect(quotes.versionOf('s1'), greaterThan(placed));
+      // A blank one changes nothing, so it is not an edit either.
+      final unchanged = quotes.versionOf('s1');
+      quotes.set('s1', '   ');
+      expect(quotes.versionOf('s1'), unchanged);
+      // Clearing a passage that is already gone is not an edit either.
+      quotes.clear('s1');
+      final cleared = quotes.versionOf('s1');
+      quotes.clear('s1');
+      expect(quotes.versionOf('s1'), cleared);
+    });
   });
 
   group('quote chip geometry', () {

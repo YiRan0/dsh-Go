@@ -5,6 +5,8 @@
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'hosts_state.dart';
+
 /// Longest passage sent, in characters; a longer one is cut with 「…」.
 const maxQuoteLength = 1200;
 
@@ -65,22 +67,43 @@ String quoteLine(String quote) => quote
     .replaceAll(RegExp(r'\s+'), ' ')
     .trim();
 
+/// The draft key of a Bot (or group) conversation on [host]: the same Bot id on
+/// two hosts is two conversations, and neither may take the other's passage.
+String botQuoteKey(HostRef host, String id) => '${host.kind.name}:${host.id}/$id';
+
 /// The passage waiting above each conversation's composer, by draft key (the
 /// session id; `new` for the new-chat screen). Kept for the app run, like
 /// draft attachments.
+///
+/// Every edit also bumps that key's version ([versionOf]). A send that started
+/// earlier compares the version it saw with the one now: same version means the
+/// person has not touched the passage since, so the reply may clear it (sent) or
+/// leave it alone (failed). A changed version means the person removed or
+/// replaced it meanwhile, and the reply must not undo that — not even when the
+/// new passage happens to read the same.
 class ComposerQuotes extends Notifier<Map<String, String>> {
+  final _versions = <String, int>{};
+
   @override
-  Map<String, String> build() => const {};
+  Map<String, String> build() {
+    _versions.clear();
+    return const {};
+  }
+
+  /// [key]'s edit count: equal versions mean nobody changed the passage.
+  int versionOf(String key) => _versions[key] ?? 0;
 
   /// Quotes [passage] in conversation [key]; a blank one changes nothing.
   void set(String key, String passage) {
     final quote = normalizeQuote(passage);
     if (quote.isEmpty) return;
+    _bump(key);
     state = Map.unmodifiable({...state, key: quote});
   }
 
   void clear(String key) {
     if (!state.containsKey(key)) return;
+    _bump(key);
     state = Map.unmodifiable({...state}..remove(key));
   }
 
@@ -90,12 +113,16 @@ class ComposerQuotes extends Notifier<Map<String, String>> {
     if (from == to) return;
     final quote = state[from];
     if (quote == null) return;
+    _bump(from);
+    if (!state.containsKey(to)) _bump(to);
     state = Map.unmodifiable(
       {...state}
         ..remove(from)
         ..putIfAbsent(to, () => quote),
     );
   }
+
+  void _bump(String key) => _versions[key] = (_versions[key] ?? 0) + 1;
 }
 
 final composerQuoteProvider = NotifierProvider<ComposerQuotes, Map<String, String>>(ComposerQuotes.new);
