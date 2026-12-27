@@ -150,6 +150,21 @@ private final class PhotoCopies {
   }
 }
 
+/// Whether a load's completion has already run. PhotosUI can call a completion again when
+/// the load's progress is cancelled, and the group must be left exactly once.
+private final class LoadOnce: @unchecked Sendable {
+  private let lock = NSLock()
+  private var done = false
+
+  func claim() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if done { return false }
+    done = true
+    return true
+  }
+}
+
 final class NativeFilesChannel: NSObject, PHPickerViewControllerDelegate, UIDocumentPickerDelegate,
   UIAdaptivePresentationControllerDelegate
 {
@@ -331,7 +346,9 @@ final class NativeFilesChannel: NSObject, PHPickerViewControllerDelegate, UIDocu
       let name = provider.suggestedName
       let kind = provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) ? UTType.image : UTType.movie
       group.enter()
+      let once = LoadOnce()
       let load = provider.loadFileRepresentation(forTypeIdentifier: kind.identifier) { url, _ in
+        guard once.claim() else { return }
         defer { group.leave() }
         guard let url else { return }
         do {
@@ -375,6 +392,9 @@ final class NativeFilesChannel: NSObject, PHPickerViewControllerDelegate, UIDocu
   }
 
   private func deliver(_ files: [SelectedFile], to picked: FileSelection) {
+    // The loads are done. Dropping their progress keeps a later cancel() from running
+    // a finished load's completion a second time.
+    picked.loads.removeAll()
     picked.files = files
     guard picked.budget.allows(sizes: files.compactMap(\.size)) else { return refuse("too-large") }
     let reply = pending
